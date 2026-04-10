@@ -1,10 +1,10 @@
 import { LuaTool } from "lua-cli";
-import { z } from "zod";
+import { z } from "zod/v3";
 
 export default class PrepareFollowUpMeetingTool implements LuaTool {
     name = "prepare_follow_up_meeting";
-    description = "Prepare a calendar-ready follow-up payload for repayment and cashflow interventions";
-
+    description =
+        "Prepare a calendar-ready draft (title, times, description) for a follow-up meeting—use only after the user has explicitly agreed to schedule; never for silent auto-booking";
     inputSchema = z.object({
         entityType: z.enum(["SME", "SACCO", "Microfinance"]),
         actionSummary: z.string(),

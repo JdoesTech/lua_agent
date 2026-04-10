@@ -1,19 +1,44 @@
 import { LuaJob, AI } from "lua-cli";
-import { readFile } from "node:fs/promises";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+const DEFAULT_SHEET_RANGE = "Transactions!A:L";
+const DEFAULT_MAX_ROWS = 500;
 
-const DEFAULT_MAX_CSV_CHARS = 60000;
-const DEFAULT_MOCK_DATA_PATH = "data/mock/cashflow_guardian_mock.csv";
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const PROJECT_ROOT = path.resolve(__dirname, "..", "..");
+type SheetValuesResponse = {
+  values?: string[][];
+};
 
-async function fetchRawCsvFromMockOnly() {
-  const mockPath = process.env.CASHFLOW_MOCK_DATA_PATH?.trim() || DEFAULT_MOCK_DATA_PATH;
-  const absoluteMockPath = path.isAbsolute(mockPath) ? mockPath : path.join(PROJECT_ROOT, mockPath);
-  const mockCsv = await readFile(absoluteMockPath, "utf8");
-  return { rawCsv: mockCsv, csvSource: `mock-file:${absoluteMockPath}` };
+async function fetchSheetRows() {
+  const apiKey = process.env.GOOGLE_SHEETS_API_KEY?.trim();
+  const spreadsheetId = process.env.GOOGLE_SHEETS_SPREADSHEET_ID?.trim();
+  const sheetRange = process.env.GOOGLE_SHEETS_RANGE?.trim() || DEFAULT_SHEET_RANGE;
+  const maxRows = Number(process.env.CASHFLOW_MAX_SHEET_ROWS ?? DEFAULT_MAX_ROWS);
+
+  if (!apiKey) throw new Error("Missing GOOGLE_SHEETS_API_KEY for direct Google Sheets read/write access.");
+  if (!spreadsheetId) throw new Error("Missing GOOGLE_SHEETS_SPREADSHEET_ID.");
+
+  const encodedRange = encodeURIComponent(sheetRange);
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodedRange}?key=${encodeURIComponent(apiKey)}&majorDimension=ROWS`;
+
+  const response = await fetch(url);
+  if (!response.ok) {
+    const responseBody = await response.text();
+    throw new Error(`Google Sheets read failed (${response.status}): ${responseBody}`);
+  }
+
+  const payload = (await response.json()) as SheetValuesResponse;
+  const values = payload.values ?? [];
+  if (values.length < 2) {
+    throw new Error("Google Sheets range returned no data rows. Ensure header + rows exist.");
+  }
+
+  const headers = values[0];
+  const rows = values.slice(1, maxRows + 1);
+  return {
+    spreadsheetId,
+    sheetRange,
+    headers,
+    rows,
+    source: `google-sheets:${spreadsheetId}:${sheetRange}`,
+  };
 }
 
 const cashFlowGuardianHourlyJob = new LuaJob({
@@ -34,7 +59,7 @@ const cashFlowGuardianHourlyJob = new LuaJob({
     businessHoursStart: 7,
     businessHoursEnd: 22,
     requiredIntegrations: ["googlecalendar"],
-    dataSource: "mock-only",
+    dataSource: "google-sheets-direct",
   },
   execute: async (job) => {
     const nowInEAT = new Date(
@@ -51,22 +76,18 @@ const cashFlowGuardianHourlyJob = new LuaJob({
       return { skipped: true, reason: "outside_business_hours_eat" };
     }
 
-    const maxCsvChars = Number(process.env.CASHFLOW_MAX_CSV_CHARS ?? DEFAULT_MAX_CSV_CHARS);
-    const { rawCsv: fetchedRawCsv, csvSource } = await fetchRawCsvFromMockOnly();
-
-    const rawCsv = fetchedRawCsv.trim();
-    const lines = rawCsv.split(/\r?\n/).filter((line) => line.trim().length > 0);
-    const header = lines[0] ?? "";
-    const limitedRawCsv = rawCsv.slice(0, maxCsvChars);
-    const preflightPreview = lines.slice(0, 6).join("\n");
-
-    if (lines.length < 2 || !header.includes(",")) {
-      throw new Error("Mock CSV is invalid. Ensure the mock file exists and contains CSV header + rows.");
-    }
+    const { spreadsheetId, sheetRange, headers, rows, source } = await fetchSheetRows();
+    const preflightPreview = JSON.stringify(
+      rows.slice(0, 5).map((row) =>
+        Object.fromEntries(headers.map((header, index) => [header, row[index] ?? ""])),
+      ),
+      null,
+      2,
+    );
 
     const jobSystemPrompt = `
 You are CashFlow Guardian running in scheduled autonomous mode.
-Use the provided raw CSV from local mock data. Parse CSV directly in the LLM.
+Use the provided Google Sheets tabular rows directly as the primary knowledge base.
 Evaluate liquidity risk, burn trend, repayment rate, PAR, defaults, and sustainability.
 Detect Entity_Type (SME/SACCO/Microfinance) and adapt recommendations.
 If risk is HIGH/CRITICAL, propose calendar follow-up with context and a meeting-link writeback target (Next_Action_Meeting_Link).
@@ -75,17 +96,21 @@ Always output:
 2) recommended actions
 3) calendar action block
 4) ROI: KES protected + hours saved
-5) audit append row payload for Agent_Flag, Agent_Action, Next_Action_Meeting_Link, ROI_Impact.
-If CSV appears truncated, still analyze the available rows and clearly note assumptions.
+5) audit sheet writeback payload for Agent_Flag, Agent_Action, Next_Action_Meeting_Link, ROI_Impact.
+6) dashboardPayload JSON with liquidity gauge, alert stream, ROI cards, recent actions, and live rows.
+Never suggest Google Drive or CSV-export workflows.
     `.trim();
 
     const result = await AI.generate(jobSystemPrompt, [
-      { type: "text", text: `CSV source: ${csvSource}` },
-      { type: "text", text: `CSV rows fetched (including header): ${lines.length}` },
-      { type: "text", text: `CSV preflight preview (first 6 lines):\n${preflightPreview}` },
+      { type: "text", text: `Google Sheets source: ${source}` },
+      { type: "text", text: `Spreadsheet ID: ${spreadsheetId}` },
+      { type: "text", text: `Sheet range: ${sheetRange}` },
+      { type: "text", text: `Rows fetched (excluding header): ${rows.length}` },
+      { type: "text", text: `Headers: ${headers.join(", ")}` },
+      { type: "text", text: `Preflight preview (first 5 rows):\n${preflightPreview}` },
       {
         type: "text",
-        text: `Raw CSV (max ${maxCsvChars} chars):\n${limitedRawCsv}`,
+        text: `Rows JSON:\n${JSON.stringify(rows.map((row) => Object.fromEntries(headers.map((header, index) => [header, row[index] ?? ""]))), null, 2)}`,
       },
       { type: "text", text: "Timezone: Africa/Nairobi. Current mode: hourly job execution." },
     ]);
@@ -93,16 +118,17 @@ If CSV appears truncated, still analyze the available rows and clearly note assu
     await job.updateMetadata({
       lastRunAt: new Date().toISOString(),
       lastRunHourEAT: currentHour,
-      lastCsvSource: csvSource,
-      lastCsvRowCount: lines.length,
-      lastCsvPreview: preflightPreview.slice(0, 500),
+      lastSheetSource: source,
+      lastSheetRange: sheetRange,
+      lastSheetRowCount: rows.length,
+      lastSheetPreview: preflightPreview.slice(0, 500),
       lastResultPreview: String(result).slice(0, 500),
     });
 
     return {
       success: true,
       ranAtEATHour: currentHour,
-      dataSource: csvSource,
+      dataSource: source,
       aiResult: result,
     };
   },

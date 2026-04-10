@@ -4,15 +4,15 @@ agent:
 skills:
   - name: cashflow-guardian
     skillId: 77929758-cc67-4ccd-91f4-8386e97c5588
-    version: 1.0.2
+    version: 1.0.10
 webhooks: []
 jobs:
   - jobId: d91b5068-5769-4964-881d-b36871e50cdb
     name: CashFlow-Guardian-Hourly
-    version: 1.0.2
+    version: 1.0.10
 preprocessors: []
 postprocessors: []
 mcpServers: []
 backup:
-  lastHash: 5924fd4d0a224bd8ec18a3c87f068372a773379dc9d9e94ffe57aaa20536f2fb
-  lastPushedAt: '2026-04-09T16:42:53.241Z'
+  lastHash: 82633364e5c8702a336a716e30d872ddd532074917dd5743b8fce30becab7630
+  lastPushedAt: '2026-04-10T20:34:04.422Z'

@@ -14,10 +14,26 @@
         <h1 class="text-2xl sm:text-3xl font-bold">CashFlow Guardian</h1>
         <p class="text-slate-400 text-sm">Autonomous M&E for SME, SACCO, and Microfinance portfolios</p>
       </div>
-      <button id="run-eval" class="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-4 py-2 rounded-lg">
-        Run Evaluation Now
-      </button>
+      <div class="flex gap-2">
+        <button id="load-sheet" class="bg-slate-700 hover:bg-slate-600 text-slate-100 font-semibold px-4 py-2 rounded-lg">Load Sheet</button>
+        <button id="run-eval" class="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-4 py-2 rounded-lg">Run Evaluation Now</button>
+      </div>
     </header>
+
+    <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 mb-6 grid gap-3 sm:grid-cols-3">
+      <label class="text-sm">
+        <span class="text-slate-400">Spreadsheet ID</span>
+        <input id="sheet-id" class="mt-1 w-full bg-slate-950 border border-slate-700 rounded p-2" placeholder="Google Sheet ID" />
+      </label>
+      <label class="text-sm">
+        <span class="text-slate-400">Range</span>
+        <input id="sheet-range" class="mt-1 w-full bg-slate-950 border border-slate-700 rounded p-2" value="Transactions!A:L" />
+      </label>
+      <label class="text-sm">
+        <span class="text-slate-400">API Key</span>
+        <input id="sheet-key" class="mt-1 w-full bg-slate-950 border border-slate-700 rounded p-2" placeholder="GOOGLE_SHEETS_API_KEY" />
+      </label>
+    </section>
 
     <section class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4 mb-6">
       <article class="bg-slate-900 border border-slate-800 rounded-xl p-4">
@@ -71,11 +87,23 @@
         </div>
       </article>
     </section>
+
+    <section class="mt-6 bg-slate-900 border border-slate-800 rounded-xl p-4">
+      <h2 class="font-semibold mb-3">Live Sheet Data</h2>
+      <div class="overflow-x-auto">
+        <table class="w-full text-sm">
+          <thead>
+            <tr id="table-head" class="text-slate-300 border-b border-slate-700"></tr>
+          </thead>
+          <tbody id="table-body" class="text-slate-400"></tbody>
+        </table>
+      </div>
+    </section>
   </main>
 
   <script>
     const ctx = document.getElementById("liquidityChart");
-    new Chart(ctx, {
+    const liquidityChart = new Chart(ctx, {
       type: "line",
       data: {
         labels: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
@@ -98,16 +126,149 @@
       }
     });
 
+    const requiredColumns = [
+      "Timestamp",
+      "Transaction_Type",
+      "Amount",
+      "Running_Balance",
+      "Entity_Type",
+      "Category",
+      "Group_ID/Member_ID",
+      "Notes",
+      "Agent_Flag",
+      "Agent_Action",
+      "Next_Action_Meeting_Link",
+      "ROI_Impact"
+    ];
+
+    let sheetHeaders = [];
+    let sheetRows = [];
+
+    function toNumber(value) {
+      const parsed = Number(String(value ?? "").replace(/[^\d.-]/g, ""));
+      return Number.isFinite(parsed) ? parsed : 0;
+    }
+
+    function renderTable(headers, rows) {
+      const headEl = document.getElementById("table-head");
+      const bodyEl = document.getElementById("table-body");
+      headEl.innerHTML = "";
+      bodyEl.innerHTML = "";
+
+      headers.forEach((header) => {
+        const th = document.createElement("th");
+        th.className = "text-left py-2 pr-3 font-medium";
+        th.textContent = header;
+        headEl.appendChild(th);
+      });
+
+      rows.slice(0, 12).forEach((row) => {
+        const tr = document.createElement("tr");
+        tr.className = "border-b border-slate-800";
+        headers.forEach((_, index) => {
+          const td = document.createElement("td");
+          td.className = "py-2 pr-3 align-top";
+          td.textContent = row[index] ?? "";
+          tr.appendChild(td);
+        });
+        bodyEl.appendChild(tr);
+      });
+    }
+
+    function evaluateRows(headers, rows) {
+      const idx = Object.fromEntries(headers.map((header, i) => [header, i]));
+      const balances = rows.map((row) => toNumber(row[idx.Running_Balance]));
+      const finalBalance = balances[balances.length - 1] ?? 0;
+      const deposits = rows.reduce((sum, row) => {
+        const type = String(row[idx.Transaction_Type] ?? "").toLowerCase();
+        const amount = toNumber(row[idx.Amount]);
+        return (type === "deposit" || type === "collection" || type === "repayment") ? sum + amount : sum;
+      }, 0);
+      const outflows = rows.reduce((sum, row) => {
+        const type = String(row[idx.Transaction_Type] ?? "").toLowerCase();
+        const amount = toNumber(row[idx.Amount]);
+        return (type === "withdrawal" || type === "disbursement") ? sum + amount : sum;
+      }, 0);
+      const burnRate = deposits > 0 ? ((outflows - deposits) / deposits) * 100 : 0;
+      const runwayDays = outflows > 0 ? (finalBalance / (outflows / 30)) : 30;
+      const highRiskRows = rows.filter((row) => ["HIGH", "CRITICAL"].includes(String(row[idx.Agent_Flag] ?? "").toUpperCase()));
+      const par = highRiskRows.length > 0 ? (highRiskRows.length / rows.length) * 100 : 0;
+      const kesProtected = rows.reduce((sum, row) => sum + toNumber(row[idx.ROI_Impact]), 0);
+      return {
+        runwayDays,
+        par,
+        burnRate,
+        kesProtected,
+        highRiskRows
+      };
+    }
+
+    async function loadSheetData() {
+      const key = document.getElementById("sheet-key").value.trim();
+      const spreadsheetId = document.getElementById("sheet-id").value.trim();
+      const range = document.getElementById("sheet-range").value.trim() || "Transactions!A:L";
+      if (!key || !spreadsheetId) {
+        alert("Enter Spreadsheet ID and API Key.");
+        return;
+      }
+      const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}?key=${encodeURIComponent(key)}&majorDimension=ROWS`;
+      const response = await fetch(url);
+      if (!response.ok) {
+        alert(`Sheet load failed: ${response.status}`);
+        return;
+      }
+      const payload = await response.json();
+      const values = payload.values || [];
+      if (values.length < 2) {
+        alert("Sheet has no data rows.");
+        return;
+      }
+      sheetHeaders = values[0];
+      sheetRows = values.slice(1);
+      renderTable(sheetHeaders, sheetRows);
+      const missing = requiredColumns.filter((column) => !sheetHeaders.includes(column));
+      if (missing.length) {
+        const alerts = document.getElementById("alerts");
+        const p = document.createElement("p");
+        p.className = "bg-amber-950 border border-amber-900 rounded p-2 text-amber-200";
+        p.textContent = `Schema warning: missing columns ${missing.join(", ")}`;
+        alerts.prepend(p);
+      }
+    }
+
     document.getElementById("run-eval").addEventListener("click", () => {
-      document.getElementById("liquidity").textContent = "5.9 days";
-      document.getElementById("par").textContent = "18.1%";
-      document.getElementById("kes").textContent = "63,000";
-      document.getElementById("hours").textContent = "17 hrs/week";
+      if (!sheetHeaders.length || !sheetRows.length) {
+        alert("Load sheet rows first.");
+        return;
+      }
+      const metrics = evaluateRows(sheetHeaders, sheetRows);
+      document.getElementById("liquidity").textContent = `${Math.max(0, metrics.runwayDays).toFixed(1)} days`;
+      document.getElementById("par").textContent = `${metrics.par.toFixed(1)}%`;
+      document.getElementById("kes").textContent = metrics.kesProtected.toLocaleString();
+      document.getElementById("hours").textContent = metrics.highRiskRows.length > 0 ? "15 hrs/week" : "8 hrs/week";
+
+      const latestBalances = sheetRows.slice(-7).map((row) => toNumber(row[sheetHeaders.indexOf("Running_Balance")]));
+      const labels = latestBalances.map((_, i) => `T-${latestBalances.length - i}`);
+      liquidityChart.data.labels = labels;
+      liquidityChart.data.datasets[0].data = latestBalances;
+      liquidityChart.update();
+
       const alerts = document.getElementById("alerts");
       const p = document.createElement("p");
-      p.className = "bg-red-950 border border-red-900 rounded p-2 text-red-200";
-      p.textContent = "CRITICAL: Evaluation run complete. Follow-up call required within 24 hours.";
+      const isCritical = metrics.runwayDays < 7 || metrics.par > 15 || metrics.burnRate > 30;
+      p.className = isCritical
+        ? "bg-red-950 border border-red-900 rounded p-2 text-red-200"
+        : "bg-emerald-950 border border-emerald-900 rounded p-2 text-emerald-200";
+      p.textContent = isCritical
+        ? "CRITICAL: Evaluation complete. Schedule follow-up meeting within 24-72h and write meeting link to Next_Action_Meeting_Link."
+        : "OK: Evaluation complete. Keep weekly monitoring cadence.";
       alerts.prepend(p);
+    });
+
+    document.getElementById("load-sheet").addEventListener("click", () => {
+      loadSheetData().catch((error) => {
+        alert(`Load failed: ${error.message}`);
+      });
     });
   </script>
 </body>
