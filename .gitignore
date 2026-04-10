@@ -3,4 +3,4 @@ dist-v2/
 job_prompt.txt
 prompt.txt
 node_modules/
-.env.example
+env.example
