@@ -1,0 +1,6 @@
+dist-v2/
+.env
+job_prompt.txt
+prompt.txt
+node_modules/
+.env.example
